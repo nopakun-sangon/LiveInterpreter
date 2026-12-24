@@ -1,5 +1,6 @@
 package com.personal.interpreter.data
 
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -9,7 +10,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class TranslationResult(
     val translatedText: String,
@@ -23,7 +26,16 @@ class TranslationRepository(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
+
+    // In-memory cache to avoid duplicate API calls (e.g. live partial -> final sentence)
+    private val cache = ConcurrentHashMap<String, TranslationResult>()
+
+    // Cooldown timestamps (epoch ms) when an endpoint hits HTTP 429
+    private val gtxCooldownUntil = AtomicLong(0L)
+    private val clients5CooldownUntil = AtomicLong(0L)
+    private val myMemoryCooldownUntil = AtomicLong(0L)
 
     suspend fun translate(
         text: String,
@@ -41,127 +53,268 @@ class TranslationRepository(
             settingsStore.getPreferredEngine()
         }
 
+        // Cache hit for Google Translate (saves quota & makes finalization instant)
+        val cacheKey = "${engine.name}:${cleanText.lowercase()}"
+        if (engine == TranslationEngine.GOOGLE_TRANSLATE) {
+            cache[cacheKey]?.let { return@withContext it }
+        }
+
+        var lastError = ""
+
+        // 1. Optional Gemini 2.5 Flash (when user selects Gemini + provides API Key)
         if (engine == TranslationEngine.GEMINI_FLASH) {
             val apiKey = settingsStore.getGeminiApiKey()
             if (apiKey.isNotBlank()) {
-                val geminiResult = runCatching {
-                    translateWithGemini(cleanText, previousContext, apiKey)
-                }.getOrNull()
-
-                if (!geminiResult.isNullOrBlank()) {
-                    return@withContext TranslationResult(geminiResult, "Gemini Flash")
+                val (geminiText, err) = translateWithGemini(cleanText, previousContext, apiKey)
+                if (!geminiText.isNullOrBlank()) {
+                    return@withContext TranslationResult(geminiText, "Gemini Flash")
                 }
+                if (!err.isNullOrBlank()) lastError = "Gemini: $err"
             }
         }
 
-        val googleResult = runCatching {
-            translateWithGoogleGtx(cleanText)
-        }.getOrNull()
+        val now = System.currentTimeMillis()
 
-        if (!googleResult.isNullOrBlank()) {
-            TranslationResult(googleResult, "Google Translate")
-        } else {
-            TranslationResult("ไม่สามารถแปลข้อความได้ในขณะนี้", "Error")
+        // 2. Free Tier 1: Google Translate (gtx)
+        if (now >= gtxCooldownUntil.get()) {
+            val (gtxText, err, code) = translateWithGoogleGtx(cleanText)
+            if (!gtxText.isNullOrBlank()) {
+                val res = TranslationResult(gtxText, "Google Translate")
+                putCache(cacheKey, res)
+                return@withContext res
+            }
+            if (code == 429) {
+                gtxCooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
+            }
+            if (!err.isNullOrBlank()) lastError = "Google(1): $err"
         }
+
+        // 3. Free Tier 2: Google Translate (clients5 chrome-ex endpoint - separate bucket)
+        if (now >= clients5CooldownUntil.get()) {
+            val (c5Text, err, code) = translateWithGoogleClients5(cleanText)
+            if (!c5Text.isNullOrBlank()) {
+                val res = TranslationResult(c5Text, "Google Translate (Alt)")
+                putCache(cacheKey, res)
+                return@withContext res
+            }
+            if (code == 429) {
+                clients5CooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
+            }
+            if (!err.isNullOrBlank()) lastError = "Google(2): $err"
+        }
+
+        // 4. Free Tier 3: MyMemory Translation API (completely independent fallback)
+        if (now >= myMemoryCooldownUntil.get()) {
+            val (mmText, err, code) = translateWithMyMemory(cleanText)
+            if (!mmText.isNullOrBlank()) {
+                val res = TranslationResult(mmText, "MyMemory")
+                putCache(cacheKey, res)
+                return@withContext res
+            }
+            if (code == 429) {
+                myMemoryCooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
+            }
+            if (!err.isNullOrBlank()) lastError = "MyMemory: $err"
+        }
+
+        val detail = if (lastError.isNotBlank()) " ($lastError)" else ""
+        TranslationResult("ไม่สามารถแปลข้อความได้ในขณะนี้$detail", "Error")
+    }
+
+    private fun putCache(key: String, result: TranslationResult) {
+        if (cache.size > MAX_CACHE_ENTRIES) {
+            cache.clear()
+        }
+        cache[key] = result
     }
 
     private fun translateWithGemini(
         text: String,
         previousContext: String?,
         apiKey: String
-    ): String? {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+    ): Pair<String?, String?> {
+        return try {
+            val url =
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
 
-        val userPrompt = if (!previousContext.isNullOrBlank()) {
-            """
-            บริบทประโยคก่อนหน้า (ห้ามแปลประโยคนี้ ใช้เพื่อเข้าใจคำสรรพนามเท่านั้น):
-            $previousContext
+            val userPrompt = if (!previousContext.isNullOrBlank()) {
+                """
+                บริบทประโยคก่อนหน้า (ห้ามแปลประโยคนี้ ใช้เพื่อเข้าใจคำสรรพนามเท่านั้น):
+                $previousContext
 
-            แปลประโยคปัจจุบันต่อไปนี้เป็นภาษาไทย:
-            $text
-            """.trimIndent()
-        } else {
-            text
-        }
+                แปลประโยคปัจจุบันต่อไปนี้เป็นภาษาไทย:
+                $text
+                """.trimIndent()
+            } else {
+                text
+            }
 
-        val bodyJson = JSONObject().apply {
-            put(
-                "system_instruction",
-                JSONObject().put(
-                    "parts",
-                    JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))
-                )
-            )
-            put(
-                "contents",
-                JSONArray().put(
+            val bodyJson = JSONObject().apply {
+                put(
+                    "system_instruction",
                     JSONObject().put(
                         "parts",
-                        JSONArray().put(JSONObject().put("text", userPrompt))
+                        JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))
                     )
                 )
-            )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("temperature", 0.2)
-                    put("maxOutputTokens", 256)
-                }
-            )
-        }
-
-        val request = Request.Builder()
-            .url(url)
-            .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                return null
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", userPrompt))
+                        )
+                    )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("temperature", 0.2)
+                        put("maxOutputTokens", 256)
+                    }
+                )
             }
-            val raw = response.body?.string() ?: return null
-            val root = JSONObject(raw)
-            val candidates = root.optJSONArray("candidates") ?: return null
-            if (candidates.length() == 0) return null
-            val content = candidates.getJSONObject(0).optJSONObject("content") ?: return null
-            val parts = content.optJSONArray("parts") ?: return null
-            if (parts.length() == 0) return null
-            return parts.getJSONObject(0).optString("text").trim().ifBlank { null }
+
+            val request = Request.Builder()
+                .url(url)
+                .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return null to "HTTP ${response.code}"
+                }
+                val raw = response.body?.string() ?: return null to "Empty body"
+                val root = JSONObject(raw)
+                val candidates = root.optJSONArray("candidates") ?: return null to "No candidates"
+                if (candidates.length() == 0) return null to "Empty candidates"
+                val content = candidates.getJSONObject(0).optJSONObject("content") ?: return null to "No content"
+                val parts = content.optJSONArray("parts") ?: return null to "No parts"
+                if (parts.length() == 0) return null to "Empty parts"
+                val out = parts.getJSONObject(0).optString("text").trim().ifBlank { null }
+                out to null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Gemini error", e)
+            null to (e.javaClass.simpleName)
         }
     }
 
-    private fun translateWithGoogleGtx(text: String): String? {
-        val encoded = URLEncoder.encode(text, "UTF-8")
-        val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=th&dt=t&q=$encoded"
+    private fun translateWithGoogleGtx(text: String): Triple<String?, String?, Int> {
+        return try {
+            val encoded = URLEncoder.encode(text, "UTF-8")
+            val url =
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=th&dt=t&q=$encoded"
 
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0")
-            .get()
-            .build()
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", CHROME_USER_AGENT)
+                .header("Accept", "application/json, text/plain, */*")
+                .get()
+                .build()
 
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                return null
-            }
-            val raw = response.body?.string() ?: return null
-            val rootArray = JSONArray(raw)
-            val sentencesArray = rootArray.optJSONArray(0) ?: return null
-            val builder = StringBuilder()
-            for (i in 0 until sentencesArray.length()) {
-                val segment = sentencesArray.optJSONArray(i) ?: continue
-                val translatedPart = segment.optString(0, "")
-                if (translatedPart.isNotEmpty() && translatedPart != "null") {
-                    builder.append(translatedPart)
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return Triple(null, "HTTP ${response.code}", response.code)
                 }
+                val raw = response.body?.string() ?: return Triple(null, "Empty", response.code)
+                val rootArray = JSONArray(raw)
+                val sentencesArray = rootArray.optJSONArray(0)
+                    ?: return Triple(null, "Parse error", response.code)
+                val builder = StringBuilder()
+                for (i in 0 until sentencesArray.length()) {
+                    val segment = sentencesArray.optJSONArray(i) ?: continue
+                    val translatedPart = segment.optString(0, "")
+                    if (translatedPart.isNotEmpty() && translatedPart != "null") {
+                        builder.append(translatedPart)
+                    }
+                }
+                val result = builder.toString().trim().ifBlank { null }
+                Triple(result, null, response.code)
             }
-            return builder.toString().trim().ifBlank { null }
+        } catch (e: Exception) {
+            Log.w(TAG, "Google gtx error", e)
+            Triple(null, e.javaClass.simpleName, -1)
+        }
+    }
+
+    private fun translateWithGoogleClients5(text: String): Triple<String?, String?, Int> {
+        return try {
+            val encoded = URLEncoder.encode(text, "UTF-8")
+            val url =
+                "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=th&q=$encoded"
+
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", CHROME_USER_AGENT)
+                .header("Accept", "application/json, text/plain, */*")
+                .get()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return Triple(null, "HTTP ${response.code}", response.code)
+                }
+                val raw = response.body?.string()?.trim()
+                    ?: return Triple(null, "Empty", response.code)
+
+                val rootArray = JSONArray(raw)
+                if (rootArray.length() == 0) return Triple(null, "Empty array", response.code)
+
+                val first = rootArray.get(0)
+                val translated = when (first) {
+                    is String -> first.trim()
+                    is JSONArray -> first.optString(0, "").trim()
+                    else -> ""
+                }.ifBlank { null }
+
+                Triple(translated, null, response.code)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Google clients5 error", e)
+            Triple(null, e.javaClass.simpleName, -1)
+        }
+    }
+
+    private fun translateWithMyMemory(text: String): Triple<String?, String?, Int> {
+        return try {
+            val encoded = URLEncoder.encode(text, "UTF-8")
+            val url = "https://api.mymemory.translated.net/get?q=$encoded&langpair=en|th"
+
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", CHROME_USER_AGENT)
+                .get()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return Triple(null, "HTTP ${response.code}", response.code)
+                }
+                val raw = response.body?.string() ?: return Triple(null, "Empty", response.code)
+                val root = JSONObject(raw)
+                val responseStatus = root.optInt("responseStatus", 200)
+                if (responseStatus == 429) {
+                    return Triple(null, "HTTP 429", 429)
+                }
+                val responseData = root.optJSONObject("responseData")
+                    ?: return Triple(null, "No responseData", response.code)
+                val translated = responseData.optString("translatedText", "").trim().ifBlank { null }
+                Triple(translated, null, response.code)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MyMemory error", e)
+            Triple(null, e.javaClass.simpleName, -1)
         }
     }
 
     companion object {
+        private const val TAG = "TranslationRepository"
+        private const val MAX_CACHE_ENTRIES = 200
+        private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
+        private const val CHROME_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 15; SM-X520) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val SYSTEM_PROMPT =
             "คุณคือล่ามแปลภาษาสำหรับการประชุมสาย IT/DevOps แปลจากภาษาอังกฤษเป็นภาษาไทยให้กระชับ เป็นธรรมชาติ อ่านง่าย และคงคำศัพท์เทคนิคภาษาอังกฤษไว้ ตอบกลับเฉพาะคำแปลภาษาไทยเท่านั้น"
     }
 }
-

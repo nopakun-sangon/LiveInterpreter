@@ -182,7 +182,7 @@ class SpeechManager(
                 if (text.isNotEmpty()) {
                     onFinalResult(text)
                 }
-                scheduleRestart(150L)
+                scheduleRestart(300L)
             }
 
             override fun onError(error: Int) {
@@ -198,20 +198,23 @@ class SpeechManager(
                 ) {
                     Log.w(TAG, "On-Device STT error $error, falling back to standard SpeechRecognizer")
                     onDeviceFailedFallbackToCloud = true
-                    scheduleRestart(250L)
+                    scheduleRestart(350L)
                     return
                 }
 
                 val delayMs = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 150L
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 600L
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 300L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 800L
                     SpeechRecognizer.ERROR_NETWORK,
                     SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
                         onStatusChange("เครือข่ายขัดข้อง กำลังเชื่อมต่อใหม่...")
                         1200L
                     }
-                    else -> 500L
+                    else -> {
+                        onStatusChange("รีสตาร์ทระบบรับเสียง (code $error)...")
+                        700L
+                    }
                 }
                 scheduleRestart(delayMs)
             }

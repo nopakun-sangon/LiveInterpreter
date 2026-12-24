@@ -31,6 +31,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val idCounter = AtomicLong(1L)
     private var lastEnglishContext: String? = null
+    private var lastLiveTranslatedPartial: String = ""
     private var livePartialTranslateJob: Job? = null
 
     private val _items = MutableStateFlow<List<TranslationItem>>(emptyList())
@@ -234,18 +235,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         livePartialTranslateJob?.cancel()
         if (partial.isBlank() || !_livePartialTranslate.value) {
+            if (partial.isBlank()) lastLiveTranslatedPartial = ""
             return
         }
 
-        // Debounced live translation using fast Google Translate so Thai flows alongside word-by-word English
+        // Skip tiny incremental updates (< 4 chars or < 8 chars change) to prevent API rate-limiting
+        val deltaChars = kotlin.math.abs(partial.length - lastLiveTranslatedPartial.length)
+        if (partial.length < 4 || (lastLiveTranslatedPartial.isNotEmpty() && deltaChars < 8)) {
+            return
+        }
+
+        // Debounced live translation using cached multi-tier free Google Translate
         livePartialTranslateJob = viewModelScope.launch {
-            delay(850L)
+            delay(1400L)
             val result = translationRepository.translate(
                 text = partial,
                 previousContext = null,
                 forceGoogleTranslate = true
             )
-            if (SessionBridge.captionState.value.partialEnglish == partial && result.translatedText.isNotBlank()) {
+            if (result.engineUsed != "Error" &&
+                SessionBridge.captionState.value.partialEnglish == partial &&
+                result.translatedText.isNotBlank()
+            ) {
+                lastLiveTranslatedPartial = partial
                 SessionBridge.updateState {
                     it.copy(partialThai = result.translatedText)
                 }
