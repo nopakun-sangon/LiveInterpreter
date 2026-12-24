@@ -25,7 +25,6 @@ class SpeechManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val sessionMutedStreams = mutableSetOf<Int>()
-    private var musicTemporarilyMuted = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var activeReadPipe: ParcelFileDescriptor? = null
 
@@ -39,10 +38,6 @@ class SpeechManager(
         if (isActive && !isPaused) {
             startRecognitionCycle()
         }
-    }
-
-    private val unmuteMusicRunnable = Runnable {
-        restoreMusicStream()
     }
 
     fun start(mode: AudioInputMode, preferOnDeviceStt: Boolean) {
@@ -127,11 +122,8 @@ class SpeechManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, Locale.US.toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            // Keep session open longer during pauses to minimize restart beeps;
-            // SentenceBuffer handles fast incremental chunking & 2.2s idle flush.
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
 
             if (currentMode == AudioInputMode.SYSTEM_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val pipeReadEnd = AudioCaptureService.openAudioPipe()
@@ -158,14 +150,10 @@ class SpeechManager(
         onStatusChange(modeLabel)
 
         try {
-            if (currentMode == AudioInputMode.MIC) {
-                muteMusicTemporarily(500L)
-            }
             recognizer.startListening(intent)
         } catch (e: Exception) {
-            restoreMusicStream()
             Log.e(TAG, "startListening error", e)
-            scheduleRestart(700L)
+            scheduleRestart(500L)
         }
     }
 
@@ -200,7 +188,7 @@ class SpeechManager(
                 if (text.isNotEmpty()) {
                     onFinalResult(text)
                 }
-                scheduleRestart(300L)
+                scheduleRestart(150L)
             }
 
             override fun onError(error: Int) {
@@ -216,14 +204,14 @@ class SpeechManager(
                 ) {
                     Log.w(TAG, "On-Device STT error $error, falling back to standard SpeechRecognizer")
                     onDeviceFailedFallbackToCloud = true
-                    scheduleRestart(350L)
+                    scheduleRestart(200L)
                     return
                 }
 
                 val delayMs = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 300L
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 800L
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 150L
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 600L
                     SpeechRecognizer.ERROR_NETWORK,
                     SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
                         onStatusChange("เครือข่ายขัดข้อง กำลังเชื่อมต่อใหม่...")
@@ -231,7 +219,7 @@ class SpeechManager(
                     }
                     else -> {
                         onStatusChange("รีสตาร์ทระบบรับเสียง (code $error)...")
-                        700L
+                        500L
                     }
                 }
                 scheduleRestart(delayMs)
@@ -247,9 +235,6 @@ class SpeechManager(
     }
 
     private fun stopRecognizerInternal() {
-        if (currentMode == AudioInputMode.MIC && speechRecognizer != null) {
-            muteMusicTemporarily(250L)
-        }
         speechRecognizer?.let { recognizer ->
             runCatching { recognizer.cancel() }
             runCatching { recognizer.destroy() }
@@ -265,7 +250,7 @@ class SpeechManager(
 
     /**
      * Keeps notification & system beep streams muted for the whole active listening session
-     * so neither start-beep nor end-beep can play.
+     * without ever touching STREAM_MUSIC so speaker/video capture stays 100% intact.
      */
     private fun muteSessionBeepStreams() {
         val am = audioManager ?: return
@@ -282,37 +267,7 @@ class SpeechManager(
         }
     }
 
-    /**
-     * Some Samsung/Google devices route the SpeechRecognizer beep through STREAM_MUSIC.
-     * In MIC mode we briefly mute STREAM_MUSIC around start/stop transitions only.
-     */
-    private fun muteMusicTemporarily(durationMs: Long) {
-        val am = audioManager ?: return
-        mainHandler.removeCallbacks(unmuteMusicRunnable)
-        if (!musicTemporarilyMuted) {
-            runCatching {
-                if (!am.isStreamMute(AudioManager.STREAM_MUSIC)) {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
-                    musicTemporarilyMuted = true
-                }
-            }
-        }
-        mainHandler.postDelayed(unmuteMusicRunnable, durationMs)
-    }
-
-    private fun restoreMusicStream() {
-        mainHandler.removeCallbacks(unmuteMusicRunnable)
-        val am = audioManager ?: return
-        if (musicTemporarilyMuted) {
-            runCatching {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-            }
-            musicTemporarilyMuted = false
-        }
-    }
-
     private fun restoreAllMutedStreams() {
-        restoreMusicStream()
         val am = audioManager ?: return
         if (sessionMutedStreams.isEmpty()) return
         for (stream in sessionMutedStreams.toList()) {
