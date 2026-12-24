@@ -7,6 +7,7 @@ enum class AudioInputMode {
 
 enum class TranslationEngine {
     GOOGLE_TRANSLATE,
+    MICROSOFT_TRANSLATOR,
     GEMINI_FLASH
 }
 

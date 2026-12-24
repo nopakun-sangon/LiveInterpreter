@@ -25,6 +25,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.personal.interpreter.data.AudioInputMode
 import com.personal.interpreter.data.SettingsStore
+import com.personal.interpreter.data.TranscriptStorage
 import com.personal.interpreter.data.TranslationItem
 import com.personal.interpreter.data.TranslationRepository
 import com.personal.interpreter.ui.MainActivity
@@ -54,6 +55,7 @@ class LiveInterpreterService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var settingsStore: SettingsStore
+    private lateinit var transcriptStorage: TranscriptStorage
     private lateinit var translationRepository: TranslationRepository
     private lateinit var sherpaEngine: SherpaStreamingEngine
     private val signalProcessor = AudioSignalProcessor()
@@ -93,7 +95,11 @@ class LiveInterpreterService : Service() {
     override fun onCreate() {
         super.onCreate()
         settingsStore = SettingsStore(applicationContext)
+        transcriptStorage = TranscriptStorage(applicationContext)
         translationRepository = TranslationRepository(settingsStore)
+        // Ensure new item IDs continue above any restored backup items
+        val maxExistingId = SessionBridge.items.value.maxOfOrNull { it.id } ?: 0L
+        itemIdCounter.set(maxExistingId + 1L)
         sherpaEngine = SherpaStreamingEngine(
             context = applicationContext,
             scope = serviceScope,
@@ -160,6 +166,7 @@ class LiveInterpreterService : Service() {
                 lastEnglishContext = null
                 lastLiveTranslatedPartial = ""
                 SessionBridge.clearItems()
+                serviceScope.launch { transcriptStorage.clearBackup() }
                 sherpaEngine.resetSession()
                 SessionBridge.updateState {
                     it.copy(
@@ -178,6 +185,7 @@ class LiveInterpreterService : Service() {
                 if (clearHistory) {
                     lastEnglishContext = null
                     SessionBridge.clearItems()
+                    serviceScope.launch { transcriptStorage.clearBackup() }
                 } else {
                     sherpaEngine.flushPendingNow()
                 }
@@ -491,7 +499,7 @@ class LiveInterpreterService : Service() {
             val result = translationRepository.translate(
                 text = partial,
                 previousContext = null,
-                forceGoogleTranslate = true
+                forceFastFreeEngine = true
             )
             if (result.engineUsed != "Error" &&
                 SessionBridge.captionState.value.partialEnglish == partial &&
@@ -527,7 +535,7 @@ class LiveInterpreterService : Service() {
             val result = translationRepository.translate(
                 text = clean,
                 previousContext = previousContext,
-                forceGoogleTranslate = false
+                forceFastFreeEngine = false
             )
 
             SessionBridge.updateItem(itemId) {
@@ -537,6 +545,9 @@ class LiveInterpreterService : Service() {
                     isTranslating = false
                 )
             }
+
+            // Persist updated transcript automatically so closing app or battery drain never loses data
+            transcriptStorage.saveBackup(SessionBridge.items.value)
 
             SessionBridge.updateState {
                 it.copy(
@@ -613,3 +624,4 @@ class LiveInterpreterService : Service() {
         const val EXTRA_CLEAR_HISTORY = "extra_clear_history"
     }
 }
+

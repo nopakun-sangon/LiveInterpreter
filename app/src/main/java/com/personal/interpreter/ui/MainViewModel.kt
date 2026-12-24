@@ -4,21 +4,25 @@ import android.app.Application
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.personal.interpreter.core.LiveInterpreterService
 import com.personal.interpreter.core.SessionBridge
 import com.personal.interpreter.data.AudioInputMode
 import com.personal.interpreter.data.LiveCaptionState
 import com.personal.interpreter.data.SettingsStore
+import com.personal.interpreter.data.TranscriptStorage
 import com.personal.interpreter.data.TranslationEngine
 import com.personal.interpreter.data.TranslationItem
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val settingsStore = SettingsStore(appContext)
+    private val transcriptStorage = TranscriptStorage(appContext)
 
     val items: StateFlow<List<TranslationItem>> = SessionBridge.items
     val captionState: StateFlow<LiveCaptionState> = SessionBridge.captionState
@@ -46,6 +50,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val next = (SessionBridge.captionState.value.popupFontScale + delta).coerceIn(0.85f, 1.40f)
             settingsStore.setPopupFontScale(next)
             SessionBridge.updateState { it.copy(popupFontScale = next) }
+        }
+
+        // Restore auto-saved transcript from previous session if memory is currently empty
+        viewModelScope.launch {
+            if (SessionBridge.items.value.isEmpty() && !SessionBridge.captionState.value.isListening) {
+                val restored = transcriptStorage.loadBackup()
+                if (restored.isNotEmpty() && SessionBridge.items.value.isEmpty()) {
+                    SessionBridge.setItems(restored)
+                    val last = restored.last()
+                    SessionBridge.updateState {
+                        it.copy(
+                            latestEnglish = last.originalText,
+                            latestThai = last.translatedText,
+                            statusMessage = "กู้คืนบันทึกอัตโนมัติ (${restored.size} ข้อความ)"
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -108,6 +130,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sendServiceAction(LiveInterpreterService.ACTION_STOP, clearHistory = clearHistory)
         } else if (clearHistory) {
             SessionBridge.clearItems()
+            viewModelScope.launch { transcriptStorage.clearBackup() }
             SessionBridge.updateState {
                 it.copy(
                     partialEnglish = "",
@@ -137,10 +160,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _micBoostEnabled.value = enableMicBoost
     }
 
-    fun exportTranscript(): String {
+    fun exportTranscriptForClipboard(): String {
         return items.value.joinToString("\n\n") { item ->
             "EN: ${item.originalText}\nTH: ${item.translatedText}"
         }
+    }
+
+    fun exportTranscriptForFile(): String {
+        return TranscriptStorage.formatForTxtExport(items.value)
     }
 
     private fun sendServiceAction(action: String, clearHistory: Boolean = false) {

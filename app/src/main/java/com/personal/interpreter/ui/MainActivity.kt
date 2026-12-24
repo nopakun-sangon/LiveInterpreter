@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -90,6 +91,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.personal.interpreter.data.AudioInputMode
 import com.personal.interpreter.data.LiveCaptionState
+import com.personal.interpreter.data.TranscriptStorage
 import com.personal.interpreter.data.TranslationEngine
 import com.personal.interpreter.data.TranslationItem
 import com.personal.interpreter.overlay.FloatingCaptionService
@@ -139,6 +141,27 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private val saveFileLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        val content = viewModel.exportTranscriptForFile()
+        if (content.isBlank()) {
+            Toast.makeText(this, "ยังไม่มีข้อความให้บันทึก", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        runCatching {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+        }.onSuccess {
+            Toast.makeText(this, "บันทึกไฟล์บทสนทนาเรียบร้อยแล้ว", Toast.LENGTH_LONG).show()
+        }.onFailure { e ->
+            Toast.makeText(this, "บันทึกไฟล์ไม่สำเร็จ: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Always keep screen awake while Live Interpreter is open
@@ -171,6 +194,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     },
                     onTogglePopupClick = {
                         toggleFloatingPopup(captionState.isPopupVisible)
+                    },
+                    onSaveFileClick = {
+                        handleSaveTranscriptToFile()
                     },
                     onCopyTranscriptClick = {
                         copyTranscriptToClipboard()
@@ -280,8 +306,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         runCatching { startService(intent) }
     }
 
+    private fun handleSaveTranscriptToFile() {
+        if (viewModel.items.value.isEmpty()) {
+            Toast.makeText(this, "ยังไม่มีบทสนทนาให้บันทึกเป็นไฟล์", Toast.LENGTH_SHORT).show()
+            return
+        }
+        saveFileLauncher.launch(TranscriptStorage.suggestFileName())
+    }
+
     private fun copyTranscriptToClipboard() {
-        val transcript = viewModel.exportTranscript()
+        val transcript = viewModel.exportTranscriptForClipboard()
         if (transcript.isBlank()) {
             Toast.makeText(this, "ยังไม่มีข้อความให้คัดลอก", Toast.LENGTH_SHORT).show()
             return
@@ -318,6 +352,7 @@ private fun InterpreterScreen(
     onPrimaryControlClick: () -> Unit,
     onStopClearClick: () -> Unit,
     onTogglePopupClick: () -> Unit,
+    onSaveFileClick: () -> Unit,
     onCopyTranscriptClick: () -> Unit,
     onOpenSettingsClick: () -> Unit,
     onSpeakThai: (String) -> Unit
@@ -338,7 +373,6 @@ private fun InterpreterScreen(
         }
     }
 
-    // Smart Auto-Scroll: only scroll automatically when user hasn't scrolled up to read history
     LaunchedEffect(items.size, captionState.partialEnglish) {
         if (items.isNotEmpty() && isNearBottom) {
             listState.animateScrollToItem(items.size)
@@ -366,6 +400,7 @@ private fun InterpreterScreen(
                 captionState = captionState,
                 onSelectMode = onSelectMode,
                 onTogglePopupClick = onTogglePopupClick,
+                onSaveFileClick = onSaveFileClick,
                 onCopyTranscriptClick = onCopyTranscriptClick,
                 onOpenSettingsClick = onOpenSettingsClick
             )
@@ -403,7 +438,6 @@ private fun InterpreterScreen(
             }
         }
 
-        // Floating "Jump to Latest" pill when user scrolls up
         if (!isNearBottom && items.isNotEmpty()) {
             Surface(
                 onClick = {
@@ -451,6 +485,7 @@ private fun TopInterpreterHeader(
     captionState: LiveCaptionState,
     onSelectMode: (AudioInputMode) -> Unit,
     onTogglePopupClick: () -> Unit,
+    onSaveFileClick: () -> Unit,
     onCopyTranscriptClick: () -> Unit,
     onOpenSettingsClick: () -> Unit
 ) {
@@ -484,7 +519,7 @@ private fun TopInterpreterHeader(
                         color = Color(0xFFECFDF5)
                     ) {
                         Text(
-                            text = "v2 Neural",
+                            text = "v2.1 Neural",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = Color(0xFF059669),
@@ -530,6 +565,14 @@ private fun TopInterpreterHeader(
                 }
             }
 
+            IconButton(onClick = onSaveFileClick) {
+                Icon(
+                    imageVector = Icons.Rounded.Save,
+                    contentDescription = "บันทึกเป็นไฟล์ .txt",
+                    tint = Color(0xFF4B5563)
+                )
+            }
+
             IconButton(onClick = onCopyTranscriptClick) {
                 Icon(
                     imageVector = Icons.Rounded.ContentCopy,
@@ -547,7 +590,6 @@ private fun TopInterpreterHeader(
             }
         }
 
-        // Live Audio Input Signal Meter Bar
         if (captionState.isListening && !captionState.isPaused) {
             Spacer(modifier = Modifier.height(8.dp))
             Row(
@@ -661,7 +703,7 @@ private fun EmptyWelcomeCard(mode: AudioInputMode) {
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
             Text(
-                text = "เอนจินใหม่ v2.0 — รับเสียงชัด 100% ไร้เสียงบี๊บ",
+                text = "Live Interpreter v2.1 — รับเสียงชัด ไร้เสียงบี๊บ",
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color(0xFF111827)
@@ -669,9 +711,9 @@ private fun EmptyWelcomeCard(mode: AudioInputMode) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = if (mode == AudioInputMode.MIC) {
-                    "ใช้โมเดล Neural Streaming ASR (Kroko Zipformer2) บนเครื่องโดยตรง พร้อมระบบขยายเสียงพูดอัตโนมัติ (AGC) ไม่มีเสียง 'ติ๊ดๆ' กวนใจ และฟังต่อเนื่องได้ยาว 60+ นาที"
+                    "ใช้โมเดล Neural Streaming ASR บนเครื่องโดยตรง + สายแปลสำรอง 4 ชั้น (Google ➔ Microsoft ➔ MyMemory) บันทึกเป็นไฟล์ .txt ได้ และเซฟอัตโนมัติกันข้อความหาย"
                 } else {
-                    "โหมดเสียงระบบสำหรับดู YouTube (ใส่หูฟังได้): ดึงเสียงดิจิทัลเข้าโมเดล Neural ASR บนเครื่องโดยตรง ขึ้นคำสดทีละคำชัดเจน กด ▶ แล้วเปิด 'Popup วิดีโอ' ได้เลย"
+                    "โหมดเสียงระบบสำหรับดู YouTube (ใส่หูฟังได้): กด ▶ แล้วเปิด 'Popup วิดีโอ' ลากมุมขวาล่าง (◢) ย่อ-ขยายเพื่อดูหลายข้อความและเลื่อนย้อนอ่านได้เลย"
                 },
                 fontSize = 14.sp,
                 color = Color(0xFF6B7280),
@@ -864,12 +906,12 @@ private fun SettingsDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(text = "ตั้งค่าระบบแปลและรับเสียง (v2)", fontWeight = FontWeight.Bold)
+            Text(text = "ตั้งค่าระบบแปลและรับเสียง (v2.1)", fontWeight = FontWeight.Bold)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "ตัวแปลภาษาหลัก",
+                    text = "ตัวแปลภาษาหลัก (มีสำรองอัตโนมัติ 4 ชั้น)",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -885,8 +927,24 @@ private fun SettingsDialog(
                         onClick = { selectedEngine = TranslationEngine.GOOGLE_TRANSLATE }
                     )
                     Column {
-                        Text("Google Translate (สำรอง 3 ชั้น)", fontWeight = FontWeight.Medium)
-                        Text("ฟรี รวดเร็ว ไม่ต้องใส่ API Key", fontSize = 12.sp, color = Color.Gray)
+                        Text("Google Translate ➔ Microsoft (แนะนำ)", fontWeight = FontWeight.Medium)
+                        Text("ฟรี ไม่ต้องใส่คีย์ สำรองต่อด้วย Microsoft & MyMemory", fontSize = 12.sp, color = Color.Gray)
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { selectedEngine = TranslationEngine.MICROSOFT_TRANSLATOR }
+                ) {
+                    RadioButton(
+                        selected = selectedEngine == TranslationEngine.MICROSOFT_TRANSLATOR,
+                        onClick = { selectedEngine = TranslationEngine.MICROSOFT_TRANSLATOR }
+                    )
+                    Column {
+                        Text("Microsoft Translator เป็นหลัก", fontWeight = FontWeight.Medium)
+                        Text("ฟรี ไม่ต้องใส่คีย์ สำรองต่อด้วย Google & MyMemory", fontSize = 12.sp, color = Color.Gray)
                     }
                 }
 
@@ -901,7 +959,7 @@ private fun SettingsDialog(
                         onClick = { selectedEngine = TranslationEngine.GEMINI_FLASH }
                     )
                     Column {
-                        Text("Gemini 2.5 Flash (+ Fallback Google)", fontWeight = FontWeight.Medium)
+                        Text("Gemini 2.5 Flash (+ Fallback 4 ชั้น)", fontWeight = FontWeight.Medium)
                         Text("แปลศัพท์ IT สละสลวย พร้อมบริบท 1 ประโยค", fontSize = 12.sp, color = Color.Gray)
                     }
                 }

@@ -34,6 +34,10 @@ object SessionBridge {
         }
     }
 
+    fun setItems(items: List<TranslationItem>) {
+        _items.value = items
+    }
+
     fun clearItems() {
         _items.value = emptyList()
     }

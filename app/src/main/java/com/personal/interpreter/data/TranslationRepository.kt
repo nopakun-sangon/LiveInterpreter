@@ -35,33 +35,34 @@ class TranslationRepository(
     // Cooldown timestamps (epoch ms) when an endpoint hits HTTP 429
     private val gtxCooldownUntil = AtomicLong(0L)
     private val clients5CooldownUntil = AtomicLong(0L)
+    private val microsoftCooldownUntil = AtomicLong(0L)
     private val myMemoryCooldownUntil = AtomicLong(0L)
 
     suspend fun translate(
         text: String,
         previousContext: String? = null,
-        forceGoogleTranslate: Boolean = false
+        forceFastFreeEngine: Boolean = false
     ): TranslationResult = withContext(Dispatchers.IO) {
         val cleanText = text.trim()
         if (cleanText.isEmpty()) {
             return@withContext TranslationResult("", "None")
         }
 
-        val engine = if (forceGoogleTranslate) {
+        val preferred = settingsStore.getPreferredEngine()
+        val engine = if (forceFastFreeEngine && preferred == TranslationEngine.GEMINI_FLASH) {
             TranslationEngine.GOOGLE_TRANSLATE
         } else {
-            settingsStore.getPreferredEngine()
+            preferred
         }
 
-        // Cache hit for Google Translate (saves quota & makes finalization instant)
         val cacheKey = "${engine.name}:${cleanText.lowercase()}"
-        if (engine == TranslationEngine.GOOGLE_TRANSLATE) {
+        if (engine != TranslationEngine.GEMINI_FLASH) {
             cache[cacheKey]?.let { return@withContext it }
         }
 
         var lastError = ""
 
-        // 1. Optional Gemini 2.5 Flash (when user selects Gemini + provides API Key)
+        // Optional Primary: Gemini 2.5 Flash (when user selects Gemini + provides API Key)
         if (engine == TranslationEngine.GEMINI_FLASH) {
             val apiKey = settingsStore.getGeminiApiKey()
             if (apiKey.isNotBlank()) {
@@ -75,7 +76,19 @@ class TranslationRepository(
 
         val now = System.currentTimeMillis()
 
-        // 2. Free Tier 1: Google Translate (gtx)
+        // Optional Primary: Microsoft Translator first if user explicitly picked Microsoft
+        if (engine == TranslationEngine.MICROSOFT_TRANSLATOR && now >= microsoftCooldownUntil.get()) {
+            val (msText, err, code) = translateWithMicrosoftEdge(cleanText)
+            if (!msText.isNullOrBlank()) {
+                val res = TranslationResult(msText, "Microsoft Translator")
+                putCache(cacheKey, res)
+                return@withContext res
+            }
+            if (code == 429) microsoftCooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
+            if (!err.isNullOrBlank()) lastError = "Microsoft: $err"
+        }
+
+        // Free Tier 1: Google Translate (gtx)
         if (now >= gtxCooldownUntil.get()) {
             val (gtxText, err, code) = translateWithGoogleGtx(cleanText)
             if (!gtxText.isNullOrBlank()) {
@@ -83,13 +96,11 @@ class TranslationRepository(
                 putCache(cacheKey, res)
                 return@withContext res
             }
-            if (code == 429) {
-                gtxCooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
-            }
+            if (code == 429) gtxCooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
             if (!err.isNullOrBlank()) lastError = "Google(1): $err"
         }
 
-        // 3. Free Tier 2: Google Translate (clients5 chrome-ex endpoint - separate bucket)
+        // Free Tier 2: Google Translate (clients5 chrome-ex endpoint - separate bucket)
         if (now >= clients5CooldownUntil.get()) {
             val (c5Text, err, code) = translateWithGoogleClients5(cleanText)
             if (!c5Text.isNullOrBlank()) {
@@ -97,13 +108,23 @@ class TranslationRepository(
                 putCache(cacheKey, res)
                 return@withContext res
             }
-            if (code == 429) {
-                clients5CooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
-            }
+            if (code == 429) clients5CooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
             if (!err.isNullOrBlank()) lastError = "Google(2): $err"
         }
 
-        // 4. Free Tier 3: MyMemory Translation API (completely independent fallback)
+        // Free Tier 3 (Right after Google!): Microsoft Translator (zero-key Edge endpoint)
+        if (engine != TranslationEngine.MICROSOFT_TRANSLATOR && now >= microsoftCooldownUntil.get()) {
+            val (msText, err, code) = translateWithMicrosoftEdge(cleanText)
+            if (!msText.isNullOrBlank()) {
+                val res = TranslationResult(msText, "Microsoft Translator")
+                putCache(cacheKey, res)
+                return@withContext res
+            }
+            if (code == 429) microsoftCooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
+            if (!err.isNullOrBlank()) lastError = "Microsoft: $err"
+        }
+
+        // Free Tier 4: MyMemory Translation API (emergency independent fallback)
         if (now >= myMemoryCooldownUntil.get()) {
             val (mmText, err, code) = translateWithMyMemory(cleanText)
             if (!mmText.isNullOrBlank()) {
@@ -111,9 +132,7 @@ class TranslationRepository(
                 putCache(cacheKey, res)
                 return@withContext res
             }
-            if (code == 429) {
-                myMemoryCooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
-            }
+            if (code == 429) myMemoryCooldownUntil.set(now + RATE_LIMIT_COOLDOWN_MS)
             if (!err.isNullOrBlank()) lastError = "MyMemory: $err"
         }
 
@@ -196,7 +215,7 @@ class TranslationRepository(
             }
         } catch (e: Exception) {
             Log.w(TAG, "Gemini error", e)
-            null to (e.javaClass.simpleName)
+            null to e.javaClass.simpleName
         }
     }
 
@@ -276,6 +295,51 @@ class TranslationRepository(
         }
     }
 
+    private fun translateWithMicrosoftEdge(text: String): Triple<String?, String?, Int> {
+        return try {
+            val url =
+                "https://edge.microsoft.com/translate/translatetext?from=en&to=th&isEnterpriseClient=false"
+            val payload = JSONArray().put(text).toString()
+
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", EDGE_USER_AGENT)
+                .header("Accept", "application/json, text/plain, */*")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return Triple(null, "HTTP ${response.code}", response.code)
+                }
+                val raw = response.body?.string()?.trim()
+                    ?: return Triple(null, "Empty", response.code)
+                val rootArray = JSONArray(raw)
+                if (rootArray.length() == 0) return Triple(null, "Empty array", response.code)
+
+                val firstObj = rootArray.optJSONObject(0)
+                    ?: return Triple(null, "Parse error", response.code)
+                val translations = firstObj.optJSONArray("translations")
+                    ?: return Triple(null, "No translations", response.code)
+                if (translations.length() == 0) return Triple(null, "Empty translations", response.code)
+
+                val builder = StringBuilder()
+                for (i in 0 until translations.length()) {
+                    val part = translations.optJSONObject(i)?.optString("text", "").orEmpty()
+                    if (part.isNotEmpty()) {
+                        if (builder.isNotEmpty()) builder.append(' ')
+                        builder.append(part)
+                    }
+                }
+                val translated = builder.toString().trim().ifBlank { null }
+                Triple(translated, null, response.code)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Microsoft Edge translator error", e)
+            Triple(null, e.javaClass.simpleName, -1)
+        }
+    }
+
     private fun translateWithMyMemory(text: String): Triple<String?, String?, Int> {
         return try {
             val encoded = URLEncoder.encode(text, "UTF-8")
@@ -314,6 +378,8 @@ class TranslationRepository(
         private const val RATE_LIMIT_COOLDOWN_MS = 60_000L
         private const val CHROME_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15; SM-X520) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private const val EDGE_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
         private const val SYSTEM_PROMPT =
             "คุณคือล่ามแปลภาษาสำหรับการประชุมสาย IT/DevOps แปลจากภาษาอังกฤษเป็นภาษาไทยให้กระชับ เป็นธรรมชาติ อ่านง่าย และคงคำศัพท์เทคนิคภาษาอังกฤษไว้ ตอบกลับเฉพาะคำแปลภาษาไทยเท่านั้น"
     }

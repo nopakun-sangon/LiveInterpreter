@@ -50,6 +50,21 @@ class SettingsStore(context: Context) {
         prefs.edit().putFloat(KEY_POPUP_FONT_SCALE, scale.coerceIn(0.85f, 1.40f)).apply()
     }
 
+    fun getPopupWidthDp(): Int {
+        return prefs.getInt(KEY_POPUP_WIDTH_DP, -1)
+    }
+
+    fun getPopupHeightDp(): Int {
+        return prefs.getInt(KEY_POPUP_HEIGHT_DP, 220)
+    }
+
+    fun setPopupSizeDp(widthDp: Int, heightDp: Int) {
+        prefs.edit()
+            .putInt(KEY_POPUP_WIDTH_DP, widthDp)
+            .putInt(KEY_POPUP_HEIGHT_DP, heightDp)
+            .apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "live_interpreter_prefs_v2"
         private const val KEY_GEMINI_API = "gemini_api_key"
@@ -57,5 +72,7 @@ class SettingsStore(context: Context) {
         private const val KEY_LIVE_PARTIAL_TRANSLATE = "live_partial_translate"
         private const val KEY_MIC_BOOST = "mic_boost_agc"
         private const val KEY_POPUP_FONT_SCALE = "popup_font_scale"
+        private const val KEY_POPUP_WIDTH_DP = "popup_width_dp"
+        private const val KEY_POPUP_HEIGHT_DP = "popup_height_dp"
     }
 }
