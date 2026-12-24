@@ -3,6 +3,7 @@ package com.personal.interpreter.core
 import android.content.Context
 import android.content.Intent
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -22,6 +23,8 @@ class SpeechManager(
     private val onStatusChange: (String) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val mutedBeepStreams = mutableSetOf<Int>()
     private var speechRecognizer: SpeechRecognizer? = null
     private var activeReadPipe: ParcelFileDescriptor? = null
 
@@ -35,6 +38,10 @@ class SpeechManager(
         if (isActive && !isPaused) {
             startRecognitionCycle()
         }
+    }
+
+    private val unmuteBeepRunnable = Runnable {
+        restoreBeepStreams()
     }
 
     fun start(mode: AudioInputMode, preferOnDeviceStt: Boolean) {
@@ -115,9 +122,11 @@ class SpeechManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, Locale.US.toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1000L)
+            // Keep session open longer during pauses to minimize restart beeps;
+            // SentenceBuffer handles fast incremental chunking & 2.2s idle flush.
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3000L)
 
             if (currentMode == AudioInputMode.SYSTEM_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val pipeReadEnd = AudioCaptureService.openAudioPipe()
@@ -144,8 +153,10 @@ class SpeechManager(
         onStatusChange(modeLabel)
 
         try {
+            muteBeepStreamsTemporarily()
             recognizer.startListening(intent)
         } catch (e: Exception) {
+            restoreBeepStreams()
             Log.e(TAG, "startListening error", e)
             scheduleRestart(700L)
         }
@@ -240,6 +251,39 @@ class SpeechManager(
         }
         activeReadPipe = null
         AudioCaptureService.closeActivePipe()
+        restoreBeepStreams()
+    }
+
+    /**
+     * Silences the Android SpeechRecognizer start/stop beep without affecting STREAM_MUSIC (YouTube/TTS).
+     */
+    private fun muteBeepStreamsTemporarily() {
+        val am = audioManager ?: return
+        mainHandler.removeCallbacks(unmuteBeepRunnable)
+        val targetStreams = intArrayOf(AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM)
+        for (stream in targetStreams) {
+            if (stream !in mutedBeepStreams) {
+                runCatching {
+                    if (!am.isStreamMute(stream)) {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                        mutedBeepStreams.add(stream)
+                    }
+                }
+            }
+        }
+        mainHandler.postDelayed(unmuteBeepRunnable, 450L)
+    }
+
+    private fun restoreBeepStreams() {
+        mainHandler.removeCallbacks(unmuteBeepRunnable)
+        val am = audioManager ?: return
+        if (mutedBeepStreams.isEmpty()) return
+        for (stream in mutedBeepStreams.toList()) {
+            runCatching {
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+            }
+        }
+        mutedBeepStreams.clear()
     }
 
     companion object {

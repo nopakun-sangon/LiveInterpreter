@@ -14,6 +14,8 @@ class SentenceBuffer(
     private val pendingWords = mutableListOf<String>()
     private val committedPartialWords = mutableListOf<String>()
     private var debounceJob: Job? = null
+    private var partialIdleFlushJob: Job? = null
+    private var latestUncommittedFromPartial: List<String> = emptyList()
 
     fun onPartialResult(partialText: String) {
         val clean = partialText.trim()
@@ -70,6 +72,7 @@ class SentenceBuffer(
                 repeat(cut) { combined.removeAt(0) }
             }
 
+            latestUncommittedFromPartial = combined.drop(pendingRemaining).toList()
             livePreview = combined.joinToString(" ").trim()
         }
 
@@ -78,6 +81,34 @@ class SentenceBuffer(
             chunksToFlush.forEach { onFlushSentence(it) }
         }
         onPartialUpdate(livePreview)
+
+        // Auto-flush if the speaker pauses for 2.2s even while SpeechRecognizer stays open
+        partialIdleFlushJob?.cancel()
+        if (livePreview.isNotBlank()) {
+            partialIdleFlushJob = scope.launch {
+                delay(PARTIAL_IDLE_FLUSH_MS)
+                flushLivePartialOnIdle()
+            }
+        }
+    }
+
+    private fun flushLivePartialOnIdle() {
+        val textToFlush = synchronized(lock) {
+            val allWords = mutableListOf<String>().apply {
+                addAll(pendingWords)
+                addAll(latestUncommittedFromPartial)
+            }
+            if (allWords.isEmpty()) return
+
+            committedPartialWords.addAll(latestUncommittedFromPartial)
+            pendingWords.clear()
+            latestUncommittedFromPartial = emptyList()
+            allWords.joinToString(" ").trim()
+        }
+        onPartialUpdate("")
+        if (textToFlush.isNotEmpty()) {
+            onFlushSentence(textToFlush)
+        }
     }
 
     fun onFinalResult(finalText: String) {
@@ -93,6 +124,8 @@ class SentenceBuffer(
 
         synchronized(lock) {
             debounceJob?.cancel()
+            partialIdleFlushJob?.cancel()
+            latestUncommittedFromPartial = emptyList()
             val rawWords = splitWords(clean)
             val startIdx = findUncommittedStartIndex(rawWords, committedPartialWords)
             committedPartialWords.clear()
@@ -145,10 +178,15 @@ class SentenceBuffer(
     fun flushNow() {
         val toFlush = synchronized(lock) {
             debounceJob?.cancel()
+            partialIdleFlushJob?.cancel()
             committedPartialWords.clear()
-            val text = pendingWords.joinToString(" ").trim()
+            val allWords = mutableListOf<String>().apply {
+                addAll(pendingWords)
+                addAll(latestUncommittedFromPartial)
+            }
             pendingWords.clear()
-            text
+            latestUncommittedFromPartial = emptyList()
+            allWords.joinToString(" ").trim()
         }
         onPartialUpdate("")
         if (toFlush.isNotEmpty()) {
@@ -159,8 +197,10 @@ class SentenceBuffer(
     fun clear() {
         synchronized(lock) {
             debounceJob?.cancel()
+            partialIdleFlushJob?.cancel()
             pendingWords.clear()
             committedPartialWords.clear()
+            latestUncommittedFromPartial = emptyList()
         }
         onPartialUpdate("")
     }
@@ -257,6 +297,7 @@ class SentenceBuffer(
         private const val FINAL_MAX_WORDS_BEFORE_SPLIT = 14
         private const val TARGET_HARD_SPLIT_WORDS = 11
         private const val SHORT_FRAGMENT_DEBOUNCE_MS = 1300L
+        private const val PARTIAL_IDLE_FLUSH_MS = 2200L
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val SPLIT_CONJUNCTIONS = setOf(
             "and", "but", "because", "so", "which", "that", "while", "when", "if", "then"

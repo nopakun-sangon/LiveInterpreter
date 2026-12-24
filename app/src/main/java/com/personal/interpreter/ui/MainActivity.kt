@@ -140,6 +140,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Always keep the tablet screen awake while the app is open
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         textToSpeech = TextToSpeech(this, this)
 
         setContent {
@@ -152,15 +154,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 val preferOnDeviceStt by viewModel.preferOnDeviceStt.collectAsState()
 
                 var showSettingsDialog by remember { mutableStateOf(false) }
-
-                // Keep screen awake during 30-60 min meetings / videos
-                LaunchedEffect(captionState.isListening, captionState.isPaused) {
-                    if (captionState.isListening && !captionState.isPaused) {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    } else {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    }
-                }
 
                 InterpreterScreen(
                     items = items,
