@@ -71,6 +71,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
         onStatusChange = { status ->
             SessionBridge.updateState { it.copy(statusMessage = status) }
+        },
+        onCycleReset = {
+            sentenceBuffer.onRecognitionCycleStarted()
         }
     )
 

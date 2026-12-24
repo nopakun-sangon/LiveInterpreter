@@ -3,7 +3,6 @@ package com.personal.interpreter.core
 import android.content.Context
 import android.content.Intent
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -20,11 +19,10 @@ class SpeechManager(
     private val context: Context,
     private val onPartialResult: (String) -> Unit,
     private val onFinalResult: (String) -> Unit,
-    private val onStatusChange: (String) -> Unit
+    private val onStatusChange: (String) -> Unit,
+    private val onCycleReset: () -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    private val sessionMutedStreams = mutableSetOf<Int>()
     private var speechRecognizer: SpeechRecognizer? = null
     private var activeReadPipe: ParcelFileDescriptor? = null
 
@@ -47,7 +45,6 @@ class SpeechManager(
             onDeviceFailedFallbackToCloud = false
             isActive = true
             isPaused = false
-            muteSessionBeepStreams()
             startRecognitionCycle()
         }
     }
@@ -57,7 +54,6 @@ class SpeechManager(
             isPaused = true
             mainHandler.removeCallbacks(restartRunnable)
             stopRecognizerInternal()
-            restoreAllMutedStreams()
             onStatusChange("หยุดชั่วคราว")
         }
     }
@@ -66,7 +62,6 @@ class SpeechManager(
         mainHandler.post {
             if (!isActive) return@post
             isPaused = false
-            muteSessionBeepStreams()
             startRecognitionCycle()
         }
     }
@@ -77,7 +72,6 @@ class SpeechManager(
             isPaused = false
             mainHandler.removeCallbacks(restartRunnable)
             stopRecognizerInternal()
-            restoreAllMutedStreams()
             onStatusChange("หยุดการฟังแล้ว")
         }
     }
@@ -90,6 +84,7 @@ class SpeechManager(
         if (!isActive || isPaused) return
 
         stopRecognizerInternal()
+        onCycleReset()
 
         if (currentMode == AudioInputMode.SYSTEM_AUDIO && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             onStatusChange("โหมดเสียงระบบ (Pipe) ต้องใช้ Android 13 ขึ้นไป")
@@ -122,8 +117,9 @@ class SpeechManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, Locale.US.toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
 
             if (currentMode == AudioInputMode.SYSTEM_AUDIO && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val pipeReadEnd = AudioCaptureService.openAudioPipe()
@@ -153,7 +149,7 @@ class SpeechManager(
             recognizer.startListening(intent)
         } catch (e: Exception) {
             Log.e(TAG, "startListening error", e)
-            scheduleRestart(500L)
+            scheduleRestart(700L)
         }
     }
 
@@ -204,7 +200,7 @@ class SpeechManager(
                 ) {
                     Log.w(TAG, "On-Device STT error $error, falling back to standard SpeechRecognizer")
                     onDeviceFailedFallbackToCloud = true
-                    scheduleRestart(200L)
+                    scheduleRestart(250L)
                     return
                 }
 
@@ -217,10 +213,7 @@ class SpeechManager(
                         onStatusChange("เครือข่ายขัดข้อง กำลังเชื่อมต่อใหม่...")
                         1200L
                     }
-                    else -> {
-                        onStatusChange("รีสตาร์ทระบบรับเสียง (code $error)...")
-                        500L
-                    }
+                    else -> 500L
                 }
                 scheduleRestart(delayMs)
             }
@@ -248,38 +241,7 @@ class SpeechManager(
         AudioCaptureService.closeActivePipe()
     }
 
-    /**
-     * Keeps notification & system beep streams muted for the whole active listening session
-     * without ever touching STREAM_MUSIC so speaker/video capture stays 100% intact.
-     */
-    private fun muteSessionBeepStreams() {
-        val am = audioManager ?: return
-        val targetStreams = intArrayOf(AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM)
-        for (stream in targetStreams) {
-            if (stream !in sessionMutedStreams) {
-                runCatching {
-                    if (!am.isStreamMute(stream)) {
-                        am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
-                        sessionMutedStreams.add(stream)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun restoreAllMutedStreams() {
-        val am = audioManager ?: return
-        if (sessionMutedStreams.isEmpty()) return
-        for (stream in sessionMutedStreams.toList()) {
-            runCatching {
-                am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
-            }
-        }
-        sessionMutedStreams.clear()
-    }
-
     companion object {
         private const val TAG = "SpeechManager"
     }
 }
-

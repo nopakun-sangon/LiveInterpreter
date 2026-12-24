@@ -14,8 +14,16 @@ class SentenceBuffer(
     private val pendingWords = mutableListOf<String>()
     private val committedPartialWords = mutableListOf<String>()
     private var debounceJob: Job? = null
-    private var partialIdleFlushJob: Job? = null
-    private var latestUncommittedFromPartial: List<String> = emptyList()
+
+    /**
+     * Called by SpeechManager whenever a new recognition cycle starts so stale
+     * partial-tracking state can NEVER swallow words from a new utterance.
+     */
+    fun onRecognitionCycleStarted() {
+        synchronized(lock) {
+            committedPartialWords.clear()
+        }
+    }
 
     fun onPartialResult(partialText: String) {
         val clean = partialText.trim()
@@ -28,19 +36,13 @@ class SentenceBuffer(
             val rawWords = splitWords(clean)
             if (rawWords.isEmpty()) return
 
-            // Strip words from this ongoing utterance that were already flushed mid-speech
-            val startIdx = findUncommittedStartIndex(rawWords, committedPartialWords)
-            if (startIdx == 0 && committedPartialWords.isNotEmpty() && rawWords.size < committedPartialWords.size - 2) {
-                // SpeechRecognizer started a brand-new utterance silently
+            val startIdx = findSafeUncommittedStartIndex(rawWords, committedPartialWords)
+            if (startIdx == 0 && committedPartialWords.isNotEmpty()) {
+                // Anchor didn't match -> fresh utterance; never drop words
                 committedPartialWords.clear()
             }
 
-            val uncommitted = if (startIdx in 0..rawWords.size) {
-                rawWords.subList(startIdx, rawWords.size)
-            } else {
-                emptyList()
-            }
-
+            val uncommitted = rawWords.subList(startIdx, rawWords.size)
             val combined = mutableListOf<String>().apply {
                 addAll(pendingWords)
                 addAll(uncommitted)
@@ -48,7 +50,8 @@ class SentenceBuffer(
 
             var pendingRemaining = pendingWords.size
 
-            // Incrementally flush chunks WHILE the speaker is still talking!
+            // Incrementally split ONLY when a continuous utterance grows long (>= 14 words)
+            // or has a clear sentence-ending punctuation mark (. ? !) with >= 4 words
             while (combined.size >= PARTIAL_AUTO_SPLIT_WORDS || hasSentenceEndingWithMinWords(combined)) {
                 val cut = findBestCutIndex(combined, isPartial = true) ?: break
                 val flushed = combined.subList(0, cut).joinToString(" ").trim()
@@ -56,7 +59,6 @@ class SentenceBuffer(
                     chunksToFlush.add(flushed)
                 }
 
-                // Track how many words came from pendingWords vs current raw partial
                 val takenFromPending = minOf(cut, pendingRemaining)
                 val takenFromPartial = cut - takenFromPending
                 if (takenFromPending > 0) {
@@ -68,11 +70,9 @@ class SentenceBuffer(
                     committedPartialWords.addAll(partialSlice)
                 }
 
-                // Remove flushed words from combined
                 repeat(cut) { combined.removeAt(0) }
             }
 
-            latestUncommittedFromPartial = combined.drop(pendingRemaining).toList()
             livePreview = combined.joinToString(" ").trim()
         }
 
@@ -81,34 +81,6 @@ class SentenceBuffer(
             chunksToFlush.forEach { onFlushSentence(it) }
         }
         onPartialUpdate(livePreview)
-
-        // Auto-flush if the speaker pauses for 2.2s even while SpeechRecognizer stays open
-        partialIdleFlushJob?.cancel()
-        if (livePreview.isNotBlank()) {
-            partialIdleFlushJob = scope.launch {
-                delay(PARTIAL_IDLE_FLUSH_MS)
-                flushLivePartialOnIdle()
-            }
-        }
-    }
-
-    private fun flushLivePartialOnIdle() {
-        val textToFlush = synchronized(lock) {
-            val allWords = mutableListOf<String>().apply {
-                addAll(pendingWords)
-                addAll(latestUncommittedFromPartial)
-            }
-            if (allWords.isEmpty()) return
-
-            committedPartialWords.addAll(latestUncommittedFromPartial)
-            pendingWords.clear()
-            latestUncommittedFromPartial = emptyList()
-            allWords.joinToString(" ").trim()
-        }
-        onPartialUpdate("")
-        if (textToFlush.isNotEmpty()) {
-            onFlushSentence(textToFlush)
-        }
     }
 
     fun onFinalResult(finalText: String) {
@@ -124,21 +96,13 @@ class SentenceBuffer(
 
         synchronized(lock) {
             debounceJob?.cancel()
-            partialIdleFlushJob?.cancel()
-            latestUncommittedFromPartial = emptyList()
             val rawWords = splitWords(clean)
-            val startIdx = findUncommittedStartIndex(rawWords, committedPartialWords)
+            val startIdx = findSafeUncommittedStartIndex(rawWords, committedPartialWords)
             committedPartialWords.clear()
 
-            val remainingFromFinal = if (startIdx in 0..rawWords.size) {
-                rawWords.subList(startIdx, rawWords.size)
-            } else {
-                emptyList()
-            }
-
+            val remainingFromFinal = rawWords.subList(startIdx, rawWords.size)
             pendingWords.addAll(remainingFromFinal)
 
-            // Split if the remaining tail is still long
             while (pendingWords.size >= FINAL_MAX_WORDS_BEFORE_SPLIT) {
                 val cut = findBestCutIndex(pendingWords, isPartial = false) ?: break
                 val chunk = pendingWords.subList(0, cut).joinToString(" ").trim()
@@ -178,15 +142,10 @@ class SentenceBuffer(
     fun flushNow() {
         val toFlush = synchronized(lock) {
             debounceJob?.cancel()
-            partialIdleFlushJob?.cancel()
             committedPartialWords.clear()
-            val allWords = mutableListOf<String>().apply {
-                addAll(pendingWords)
-                addAll(latestUncommittedFromPartial)
-            }
+            val text = pendingWords.joinToString(" ").trim()
             pendingWords.clear()
-            latestUncommittedFromPartial = emptyList()
-            allWords.joinToString(" ").trim()
+            text
         }
         onPartialUpdate("")
         if (toFlush.isNotEmpty()) {
@@ -197,41 +156,48 @@ class SentenceBuffer(
     fun clear() {
         synchronized(lock) {
             debounceJob?.cancel()
-            partialIdleFlushJob?.cancel()
             pendingWords.clear()
             committedPartialWords.clear()
-            latestUncommittedFromPartial = emptyList()
         }
         onPartialUpdate("")
     }
 
     /**
-     * Finds where the uncommitted words begin in [rawWords] after [committed] words
-     * were already flushed mid-speech, tolerating minor SpeechRecognizer rewrites/punctuation.
+     * Strictly verifies that [rawWords] actually contains the tail of [committed] near the expected
+     * boundary before stripping it. If it does NOT match, returns 0 so new words are NEVER lost.
      */
-    private fun findUncommittedStartIndex(rawWords: List<String>, committed: List<String>): Int {
+    private fun findSafeUncommittedStartIndex(rawWords: List<String>, committed: List<String>): Int {
         if (committed.isEmpty()) return 0
-        if (rawWords.size <= committed.size) {
-            // Check if rawWords is just a slight rewrite of the already-committed prefix
-            return if (rawWords.size >= committed.size - 2) rawWords.size else 0
-        }
 
-        // Try anchoring on the last 2 committed words around the expected boundary
         val anchorSize = minOf(2, committed.size)
         val anchor = committed.takeLast(anchorSize).map { normalizeWord(it) }
         val expectedEnd = committed.size
         val searchFrom = (expectedEnd - 3).coerceAtLeast(anchorSize)
         val searchTo = (expectedEnd + 3).coerceAtMost(rawWords.size)
 
-        for (endPos in searchFrom..searchTo) {
-            val candidate = rawWords.subList(endPos - anchorSize, endPos).map { normalizeWord(it) }
-            if (candidate == anchor) {
-                return endPos
+        if (searchFrom <= searchTo) {
+            for (endPos in searchFrom..searchTo) {
+                val candidate = rawWords.subList(endPos - anchorSize, endPos).map { normalizeWord(it) }
+                if (candidate == anchor) {
+                    return endPos
+                }
             }
         }
 
-        // Fallback to exact word count boundary
-        return committed.size.coerceAtMost(rawWords.size)
+        // Also check single last word if SpeechRecognizer rewrote the second-to-last word
+        val lastWord = normalizeWord(committed.last())
+        val singleFrom = (expectedEnd - 2).coerceAtLeast(1)
+        val singleTo = (expectedEnd + 2).coerceAtMost(rawWords.size)
+        if (singleFrom <= singleTo && lastWord.length >= 2) {
+            for (endPos in singleFrom..singleTo) {
+                if (normalizeWord(rawWords[endPos - 1]) == lastWord) {
+                    return endPos
+                }
+            }
+        }
+
+        // Did NOT match -> treat as fresh text; NEVER blindly chop words
+        return 0
     }
 
     private fun hasSentenceEndingWithMinWords(words: List<String>): Boolean {
@@ -247,9 +213,8 @@ class SentenceBuffer(
 
     private fun findBestCutIndex(words: List<String>, isPartial: Boolean): Int? {
         val trailingGuard = if (isPartial) 1 else 0
-        val punctuationMax = minOf(words.size - trailingGuard, 14)
+        val punctuationMax = minOf(words.size - trailingGuard, 15)
 
-        // 1. Prefer sentence-ending punctuation (. ? !) as soon as we have >= 4 words
         if (punctuationMax >= MIN_WORDS_IMMEDIATE_FLUSH) {
             for (i in (MIN_WORDS_IMMEDIATE_FLUSH - 1) until punctuationMax) {
                 val w = words[i]
@@ -260,10 +225,9 @@ class SentenceBuffer(
         }
 
         val minCut = if (isPartial) 6 else 5
-        val maxCut = minOf(words.size - (if (isPartial) 2 else 1), 14)
+        val maxCut = minOf(words.size - (if (isPartial) 2 else 1), 15)
         if (maxCut < minCut) return null
 
-        // 2. Prefer comma or semicolon
         for (i in (minCut - 1) until maxCut) {
             val w = words[i]
             if (w.endsWith(",") || w.endsWith(";")) {
@@ -271,7 +235,6 @@ class SentenceBuffer(
             }
         }
 
-        // 3. Prefer splitting right before a conjunction
         for (i in minCut until maxCut) {
             val norm = normalizeWord(words[i])
             if (norm in SPLIT_CONJUNCTIONS) {
@@ -279,7 +242,6 @@ class SentenceBuffer(
             }
         }
 
-        // 4. Hard split at target chunk size (~11 words) so captions never stall
         return minOf(TARGET_HARD_SPLIT_WORDS, maxCut)
     }
 
@@ -293,11 +255,10 @@ class SentenceBuffer(
 
     companion object {
         private const val MIN_WORDS_IMMEDIATE_FLUSH = 4
-        private const val PARTIAL_AUTO_SPLIT_WORDS = 13
-        private const val FINAL_MAX_WORDS_BEFORE_SPLIT = 14
-        private const val TARGET_HARD_SPLIT_WORDS = 11
-        private const val SHORT_FRAGMENT_DEBOUNCE_MS = 1300L
-        private const val PARTIAL_IDLE_FLUSH_MS = 2200L
+        private const val PARTIAL_AUTO_SPLIT_WORDS = 14
+        private const val FINAL_MAX_WORDS_BEFORE_SPLIT = 15
+        private const val TARGET_HARD_SPLIT_WORDS = 12
+        private const val SHORT_FRAGMENT_DEBOUNCE_MS = 1500L
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val SPLIT_CONJUNCTIONS = setOf(
             "and", "but", "because", "so", "which", "that", "while", "when", "if", "then"
