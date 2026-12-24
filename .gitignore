@@ -11,3 +11,6 @@ local.properties
 *.keystore
 *.jks
 
+# Downloaded during CI build (cached on GitHub Actions)
+app/libs/*.aar
+app/src/main/assets/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06/

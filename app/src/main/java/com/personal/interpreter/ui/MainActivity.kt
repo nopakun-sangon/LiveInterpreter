@@ -19,6 +19,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,13 +29,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -41,6 +44,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -54,6 +58,7 @@ import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,9 +72,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,12 +88,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.personal.interpreter.core.AudioCaptureService
 import com.personal.interpreter.data.AudioInputMode
 import com.personal.interpreter.data.LiveCaptionState
 import com.personal.interpreter.data.TranslationEngine
 import com.personal.interpreter.data.TranslationItem
 import com.personal.interpreter.overlay.FloatingCaptionService
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
@@ -116,13 +123,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val serviceIntent = Intent(this, AudioCaptureService::class.java).apply {
-                action = AudioCaptureService.ACTION_START
-                putExtra(AudioCaptureService.EXTRA_RESULT_CODE, result.resultCode)
-                putExtra(AudioCaptureService.EXTRA_RESULT_DATA, result.data)
-            }
-            ContextCompat.startForegroundService(this, serviceIntent)
-            viewModel.startSystemAudioListening()
+            viewModel.startSystemAudioListening(result.resultCode, result.data!!)
         } else {
             Toast.makeText(this, "ยกเลิกการดักจับเสียงระบบ", Toast.LENGTH_SHORT).show()
         }
@@ -140,7 +141,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Always keep the tablet screen awake while the app is open
+        // Always keep screen awake while Live Interpreter is open
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         textToSpeech = TextToSpeech(this, this)
 
@@ -151,7 +152,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 val preferredEngine by viewModel.preferredEngine.collectAsState()
                 val geminiApiKey by viewModel.geminiApiKey.collectAsState()
                 val livePartialTranslate by viewModel.livePartialTranslate.collectAsState()
-                val preferOnDeviceStt by viewModel.preferOnDeviceStt.collectAsState()
+                val micBoostEnabled by viewModel.micBoostEnabled.collectAsState()
 
                 var showSettingsDialog by remember { mutableStateOf(false) }
 
@@ -187,10 +188,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         currentEngine = preferredEngine,
                         currentApiKey = geminiApiKey,
                         currentLivePartial = livePartialTranslate,
-                        currentPreferOnDevice = preferOnDeviceStt,
+                        currentMicBoost = micBoostEnabled,
                         onDismiss = { showSettingsDialog = false },
-                        onSave = { engine, key, livePartial, onDevice ->
-                            viewModel.updateSettings(engine, key, livePartial, onDevice)
+                        onSave = { engine, key, livePartial, micBoost ->
+                            viewModel.updateSettings(engine, key, livePartial, micBoost)
                             showSettingsDialog = false
                             Toast.makeText(this, "บันทึกการตั้งค่าแล้ว", Toast.LENGTH_SHORT).show()
                         }
@@ -322,12 +323,25 @@ private fun InterpreterScreen(
     onSpeakThai: (String) -> Unit
 ) {
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
 
-    // Auto-scroll to latest card or live partial card
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val total = layoutInfo.totalItemsCount
+            if (total <= 3) {
+                true
+            } else {
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= total - 3
+            }
+        }
+    }
+
+    // Smart Auto-Scroll: only scroll automatically when user hasn't scrolled up to read history
     LaunchedEffect(items.size, captionState.partialEnglish) {
-        val targetIndex = items.size
-        if (targetIndex > 0) {
-            listState.animateScrollToItem(targetIndex)
+        if (items.isNotEmpty() && isNearBottom) {
+            listState.animateScrollToItem(items.size)
         }
     }
 
@@ -348,7 +362,6 @@ private fun InterpreterScreen(
             .navigationBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar
             TopInterpreterHeader(
                 captionState = captionState,
                 onSelectMode = onSelectMode,
@@ -357,7 +370,6 @@ private fun InterpreterScreen(
                 onOpenSettingsClick = onOpenSettingsClick
             )
 
-            // Translation list
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -379,7 +391,6 @@ private fun InterpreterScreen(
                     )
                 }
 
-                // Live word-by-word partial card at the bottom
                 item(key = "live_partial_card") {
                     if (captionState.partialEnglish.isNotBlank() || captionState.isListening) {
                         LivePartialCard(captionState = captionState)
@@ -387,12 +398,42 @@ private fun InterpreterScreen(
                 }
 
                 item(key = "bottom_spacer") {
-                    Spacer(modifier = Modifier.height(104.dp))
+                    Spacer(modifier = Modifier.height(108.dp))
                 }
             }
         }
 
-        // Bottom circular controls (Samsung Interpreter style)
+        // Floating "Jump to Latest" pill when user scrolls up
+        if (!isNearBottom && items.isNotEmpty()) {
+            Surface(
+                onClick = {
+                    coroutineScope.launch {
+                        listState.animateScrollToItem(items.size)
+                    }
+                },
+                shape = RoundedCornerShape(20.dp),
+                color = Color(0xFF111827).copy(alpha = 0.88f),
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(bottom = 100.dp, end = 20.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowDownward,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("ล่าสุด", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
         BottomControlBar(
             captionState = captionState,
             onPrimaryControlClick = onPrimaryControlClick,
@@ -413,10 +454,16 @@ private fun TopInterpreterHeader(
     onCopyTranscriptClick: () -> Unit,
     onOpenSettingsClick: () -> Unit
 ) {
+    val animatedLevel by animateFloatAsState(
+        targetValue = if (captionState.isListening && !captionState.isPaused) captionState.audioLevel else 0f,
+        animationSpec = tween(durationMillis = 120),
+        label = "audio_level"
+    )
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color.White.copy(alpha = 0.94f))
+            .background(Color.White.copy(alpha = 0.95f))
             .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
         Row(
@@ -424,12 +471,27 @@ private fun TopInterpreterHeader(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Live Interpreter",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFF111827)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Live Interpreter",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF111827)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFFECFDF5)
+                    ) {
+                        Text(
+                            text = "v2 Neural",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF059669),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                }
                 Text(
                     text = captionState.statusMessage,
                     fontSize = 12.sp,
@@ -443,7 +505,6 @@ private fun TopInterpreterHeader(
                 )
             }
 
-            // Floating Popup Button for Video / YouTube
             Surface(
                 onClick = onTogglePopupClick,
                 shape = RoundedCornerShape(20.dp),
@@ -486,9 +547,43 @@ private fun TopInterpreterHeader(
             }
         }
 
+        // Live Audio Input Signal Meter Bar
+        if (captionState.isListening && !captionState.isPaused) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "สัญญาณเสียง",
+                    fontSize = 11.sp,
+                    color = Color(0xFF6B7280)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color(0xFFE5E7EB))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(animatedLevel.coerceIn(0.03f, 1f))
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(Color(0xFF3B82F6), Color(0xFF10B981))
+                                )
+                            )
+                    )
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Audio Input Toggle (Mic vs System Audio for YouTube)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -498,7 +593,7 @@ private fun TopInterpreterHeader(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             ModeSegmentButton(
-                label = "ไมค์ (ประชุม / ทั่วไป)",
+                label = "ไมค์ (ประชุม / ลำโพง)",
                 icon = Icons.Rounded.Mic,
                 selected = captionState.mode == AudioInputMode.MIC,
                 onClick = { onSelectMode(AudioInputMode.MIC) },
@@ -561,12 +656,12 @@ private fun EmptyWelcomeCard(mode: AudioInputMode) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.9f)),
+        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.92f)),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
             Text(
-                text = "พร้อมแปลภาษาอังกฤษ → ไทยแบบเรียลไทม์",
+                text = "เอนจินใหม่ v2.0 — รับเสียงชัด 100% ไร้เสียงบี๊บ",
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color(0xFF111827)
@@ -574,9 +669,9 @@ private fun EmptyWelcomeCard(mode: AudioInputMode) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = if (mode == AudioInputMode.MIC) {
-                    "กดปุ่ม ▶ ด้านล่างเพื่อเริ่มฟังผ่านไมโครโฟน ข้อความภาษาอังกฤษจะขึ้นสดทีละคำและแปลเป็นภาษาไทยด้วย Google Translate อัตโนมัติ"
+                    "ใช้โมเดล Neural Streaming ASR (Kroko Zipformer2) บนเครื่องโดยตรง พร้อมระบบขยายเสียงพูดอัตโนมัติ (AGC) ไม่มีเสียง 'ติ๊ดๆ' กวนใจ และฟังต่อเนื่องได้ยาว 60+ นาที"
                 } else {
-                    "โหมดเสียงระบบสำหรับดู YouTube (ใส่หูฟังได้): กดปุ่ม ▶ เพื่ออนุญาตดักเสียงระบบ จากนั้นกด 'Popup วิดีโอ' แล้วสลับไปเปิด YouTube ได้เลย"
+                    "โหมดเสียงระบบสำหรับดู YouTube (ใส่หูฟังได้): ดึงเสียงดิจิทัลเข้าโมเดล Neural ASR บนเครื่องโดยตรง ขึ้นคำสดทีละคำชัดเจน กด ▶ แล้วเปิด 'Popup วิดีโอ' ได้เลย"
                 },
                 fontSize = 14.sp,
                 color = Color(0xFF6B7280),
@@ -662,13 +757,14 @@ private fun LivePartialCard(captionState: LiveCaptionState) {
                 .padding(horizontal = 18.dp, vertical = 14.dp)
         ) {
             Text(
-                text = if (captionState.partialEnglish.isNotBlank()) {
-                    captionState.partialEnglish
-                } else {
-                    "กำลังฟังเสียงพูดภาษาอังกฤษ..."
+                text = when {
+                    captionState.isModelLoading -> "กำลังโหลดโมเดลเสียง Neural ASR..."
+                    captionState.partialEnglish.isNotBlank() -> captionState.partialEnglish
+                    captionState.isPaused -> "หยุดฟังชั่วคราว"
+                    else -> "กำลังฟังเสียงพูดภาษาอังกฤษ (ไร้เสียงบี๊บ)..."
                 },
                 fontSize = 15.sp,
-                color = Color(0xFF6B7280),
+                color = Color(0xFF4B5563),
                 lineHeight = 22.sp
             )
             if (captionState.partialThai.isNotBlank()) {
@@ -676,7 +772,7 @@ private fun LivePartialCard(captionState: LiveCaptionState) {
                 Text(
                     text = captionState.partialThai,
                     fontSize = 17.sp,
-                    color = Color(0xFF3B82F6),
+                    color = Color(0xFF2563EB),
                     lineHeight = 24.sp
                 )
             }
@@ -696,9 +792,9 @@ private fun BottomControlBar(
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Large Pause / Resume / Start circular button
         Surface(
             onClick = onPrimaryControlClick,
+            enabled = !captionState.isModelLoading,
             shape = CircleShape,
             color = when {
                 !captionState.isListening -> Color(0xFF1A56DB)
@@ -709,22 +805,29 @@ private fun BottomControlBar(
             modifier = Modifier.size(68.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (captionState.isListening && !captionState.isPaused) {
-                        Icons.Rounded.Pause
-                    } else {
-                        Icons.Rounded.PlayArrow
-                    },
-                    contentDescription = "Start / Pause / Resume",
-                    tint = Color.White,
-                    modifier = Modifier.size(34.dp)
-                )
+                if (captionState.isModelLoading) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(28.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (captionState.isListening && !captionState.isPaused) {
+                            Icons.Rounded.Pause
+                        } else {
+                            Icons.Rounded.PlayArrow
+                        },
+                        contentDescription = "Start / Pause / Resume",
+                        tint = Color.White,
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
             }
         }
 
         Spacer(modifier = Modifier.width(24.dp))
 
-        // Large Stop / Clear circular button
         Surface(
             onClick = onStopClearClick,
             shape = CircleShape,
@@ -749,19 +852,19 @@ private fun SettingsDialog(
     currentEngine: TranslationEngine,
     currentApiKey: String,
     currentLivePartial: Boolean,
-    currentPreferOnDevice: Boolean,
+    currentMicBoost: Boolean,
     onDismiss: () -> Unit,
     onSave: (TranslationEngine, String, Boolean, Boolean) -> Unit
 ) {
     var selectedEngine by remember { mutableStateOf(currentEngine) }
     var apiKeyText by remember { mutableStateOf(currentApiKey) }
     var livePartial by remember { mutableStateOf(currentLivePartial) }
-    var preferOnDevice by remember { mutableStateOf(currentPreferOnDevice) }
+    var micBoost by remember { mutableStateOf(currentMicBoost) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(text = "ตั้งค่าระบบแปลภาษา", fontWeight = FontWeight.Bold)
+            Text(text = "ตั้งค่าระบบแปลและรับเสียง (v2)", fontWeight = FontWeight.Bold)
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -782,7 +885,7 @@ private fun SettingsDialog(
                         onClick = { selectedEngine = TranslationEngine.GOOGLE_TRANSLATE }
                     )
                     Column {
-                        Text("Google Translate (แนะนำ)", fontWeight = FontWeight.Medium)
+                        Text("Google Translate (สำรอง 3 ชั้น)", fontWeight = FontWeight.Medium)
                         Text("ฟรี รวดเร็ว ไม่ต้องใส่ API Key", fontSize = 12.sp, color = Color.Gray)
                     }
                 }
@@ -817,10 +920,10 @@ private fun SettingsDialog(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("แปลสดระหว่างพูด", fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("แสดงคำแปลไทยไหลตามทีละคำ", fontSize = 12.sp, color = Color.Gray)
+                        Text("ขยายเสียงไมค์อัตโนมัติ (AGC)", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("ช่วยให้จับเสียงลำโพง/คนพูดไกลๆ ได้ชัดขึ้น", fontSize = 12.sp, color = Color.Gray)
                     }
-                    Switch(checked = livePartial, onCheckedChange = { livePartial = it })
+                    Switch(checked = micBoost, onCheckedChange = { micBoost = it })
                 }
 
                 Row(
@@ -829,16 +932,16 @@ private fun SettingsDialog(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("ใช้ On-Device STT ก่อน", fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("ขึ้นคำไว ลดเสียงบี๊บ (Android 13+)", fontSize = 12.sp, color = Color.Gray)
+                        Text("แปลสดระหว่างพูด", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("แสดงคำแปลไทยไหลตามทีละคำ", fontSize = 12.sp, color = Color.Gray)
                     }
-                    Switch(checked = preferOnDevice, onCheckedChange = { preferOnDevice = it })
+                    Switch(checked = livePartial, onCheckedChange = { livePartial = it })
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                onSave(selectedEngine, apiKeyText, livePartial, preferOnDevice)
+                onSave(selectedEngine, apiKeyText, livePartial, micBoost)
             }) {
                 Text("บันทึก")
             }
@@ -850,4 +953,3 @@ private fun SettingsDialog(
         }
     )
 }
-

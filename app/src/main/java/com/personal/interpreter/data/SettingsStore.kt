@@ -34,20 +34,28 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_LIVE_PARTIAL_TRANSLATE, enabled).apply()
     }
 
-    fun isPreferOnDeviceStt(): Boolean {
-        return prefs.getBoolean(KEY_PREFER_ON_DEVICE_STT, true)
+    fun isMicBoostEnabled(): Boolean {
+        return prefs.getBoolean(KEY_MIC_BOOST, true)
     }
 
-    fun setPreferOnDeviceStt(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_PREFER_ON_DEVICE_STT, enabled).apply()
+    fun setMicBoostEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_MIC_BOOST, enabled).apply()
+    }
+
+    fun getPopupFontScale(): Float {
+        return prefs.getFloat(KEY_POPUP_FONT_SCALE, 1.0f).coerceIn(0.85f, 1.40f)
+    }
+
+    fun setPopupFontScale(scale: Float) {
+        prefs.edit().putFloat(KEY_POPUP_FONT_SCALE, scale.coerceIn(0.85f, 1.40f)).apply()
     }
 
     companion object {
-        private const val PREFS_NAME = "live_interpreter_prefs"
+        private const val PREFS_NAME = "live_interpreter_prefs_v2"
         private const val KEY_GEMINI_API = "gemini_api_key"
         private const val KEY_ENGINE = "preferred_engine"
         private const val KEY_LIVE_PARTIAL_TRANSLATE = "live_partial_translate"
-        private const val KEY_PREFER_ON_DEVICE_STT = "prefer_on_device_stt"
+        private const val KEY_MIC_BOOST = "mic_boost_agc"
+        private const val KEY_POPUP_FONT_SCALE = "popup_font_scale"
     }
 }
-

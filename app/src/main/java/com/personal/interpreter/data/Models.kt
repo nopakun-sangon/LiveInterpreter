@@ -24,10 +24,12 @@ data class LiveCaptionState(
     val partialThai: String = "",
     val latestEnglish: String = "",
     val latestThai: String = "",
+    val audioLevel: Float = 0f,
+    val isModelLoading: Boolean = false,
     val isListening: Boolean = false,
     val isPaused: Boolean = false,
     val isPopupVisible: Boolean = false,
+    val popupFontScale: Float = 1.0f,
     val mode: AudioInputMode = AudioInputMode.MIC,
-    val statusMessage: String = "พร้อมใช้งาน"
+    val statusMessage: String = "พร้อมใช้งาน (Neural ASR ไร้เสียงบี๊บ)"
 )
-

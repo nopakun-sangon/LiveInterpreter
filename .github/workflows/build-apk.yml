@@ -1,4 +1,4 @@
-name: Build Android Debug APK
+name: Build Android Debug APK (v2 Neural ASR)
 
 on:
   push:
@@ -19,6 +19,35 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Cache Sherpa-ONNX AAR and Kroko 2025 English Model
+        id: cache-asr
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/libs/sherpa-onnx-2.0.4.aar
+            app/src/main/assets/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06
+          key: sherpa-onnx-2.0.4-kroko-en-2025-08-06-v1
+
+      - name: Download Sherpa-ONNX AAR & Kroko 2025 Streaming Model
+        if: steps.cache-asr.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p app/libs
+          curl -fL --retry 3 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar" \
+            -o app/libs/sherpa-onnx-2.0.4.aar
+
+          mkdir -p /tmp/asr_extract app/src/main/assets/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06
+          curl -fL --retry 3 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06.tar.bz2" \
+            -o /tmp/kroko.tar.bz2
+          tar -xjf /tmp/kroko.tar.bz2 -C /tmp/asr_extract
+
+          SRC="/tmp/asr_extract/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
+          DST="app/src/main/assets/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
+          cp "$SRC/encoder.onnx" "$SRC/decoder.onnx" "$SRC/joiner.onnx" "$SRC/tokens.txt" "$DST/"
+          ls -lh app/libs "$DST"
+          rm -rf /tmp/kroko.tar.bz2 /tmp/asr_extract
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -37,4 +66,3 @@ jobs:
           name: LiveInterpreter-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
-

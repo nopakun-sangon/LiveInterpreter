@@ -25,10 +25,15 @@ android {
         applicationId = "com.personal.interpreter"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
 
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
+
+        ndk {
+            // arm64-v8a for Galaxy Tab S10 FE, x86_64 for Ubuntu Waydroid testing
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
     }
 
     buildTypes {
@@ -55,6 +60,11 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        // Keep ONNX model weights uncompressed so native AssetManager memory-maps them directly
+        noCompress += listOf("onnx", "ort", "bin", "txt")
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -63,6 +73,8 @@ android {
 }
 
 dependencies {
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
+
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
@@ -81,4 +93,3 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
-

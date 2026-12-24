@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -62,6 +63,20 @@ class FloatingCaptionService : Service() {
         return START_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val wm = windowManager ?: return
+        val view = overlayView ?: return
+        val params = layoutParams ?: return
+
+        val displayWidth = resources.displayMetrics.widthPixels
+        val displayHeight = resources.displayMetrics.heightPixels
+        params.width = (displayWidth * 0.74f).toInt().coerceIn(dp(300), dp(760))
+        params.x = 0
+        params.y = params.y.coerceIn(dp(24), (displayHeight * 0.80f).toInt())
+        runCatching { wm.updateViewLayout(view, params) }
+    }
+
     private fun startAsForeground() {
         createNotificationChannel()
         val openIntent = Intent(this, MainActivity::class.java).apply {
@@ -98,7 +113,7 @@ class FloatingCaptionService : Service() {
         windowManager = wm
 
         val displayWidth = resources.displayMetrics.widthPixels
-        val popupWidth = (displayWidth * 0.72f).toInt().coerceIn(dp(300), dp(680))
+        val popupWidth = (displayWidth * 0.74f).toInt().coerceIn(dp(300), dp(760))
 
         val params = WindowManager.LayoutParams(
             popupWidth,
@@ -120,13 +135,12 @@ class FloatingCaptionService : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor("#E3111827"))
+                setColor(Color.parseColor("#E6111827"))
                 setStroke(dp(1), Color.parseColor("#44FFFFFF"))
             }
             elevation = dp(8).toFloat()
         }
 
-        // Top control & drag bar
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -145,6 +159,14 @@ class FloatingCaptionService : Service() {
         }
         statusBadgeView = statusBadge
 
+        val fontDownBtn = makeHeaderButton("A-") {
+            SessionBridge.onAdjustPopupFontScale?.invoke(-0.10f)
+        }
+
+        val fontUpBtn = makeHeaderButton("A+") {
+            SessionBridge.onAdjustPopupFontScale?.invoke(0.10f)
+        }
+
         val pauseBtn = makeHeaderButton("⏸") {
             SessionBridge.onTogglePauseFromOverlay?.invoke()
         }
@@ -162,11 +184,12 @@ class FloatingCaptionService : Service() {
         }
 
         header.addView(statusBadge)
+        header.addView(fontDownBtn)
+        header.addView(fontUpBtn)
         header.addView(pauseBtn)
         header.addView(expandBtn)
         header.addView(closeBtn)
 
-        // English live line (word-by-word)
         val englishTv = TextView(this).apply {
             text = "รอรับเสียงภาษาอังกฤษ..."
             setTextColor(Color.parseColor("#D1D5DB"))
@@ -177,7 +200,6 @@ class FloatingCaptionService : Service() {
         }
         englishTextView = englishTv
 
-        // Thai translation line
         val thaiTv = TextView(this).apply {
             text = "คำแปลภาษาไทยจะแสดงที่นี่"
             setTextColor(Color.parseColor("#FFFFFF"))
@@ -202,9 +224,9 @@ class FloatingCaptionService : Service() {
         return TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(10).toFloat()
@@ -214,7 +236,7 @@ class FloatingCaptionService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(6)
+                marginStart = dp(5)
             }
             setOnClickListener { onClick() }
         }
@@ -262,13 +284,23 @@ class FloatingCaptionService : Service() {
 
     private fun renderState(state: LiveCaptionState) {
         val modeLabel = if (state.mode == AudioInputMode.SYSTEM_AUDIO) "เสียงระบบ" else "ไมค์"
-        val statusIcon = when {
+        val voiceDot = if (state.audioLevel > 0.08f) "🟢" else "●"
+        val statusText = when {
+            state.isModelLoading -> "⏳ กำลังเตรียมโมเดล..."
             !state.isListening -> "○ หยุดอยู่"
             state.isPaused -> "⏸ หยุดชั่วคราว"
-            else -> "● กำลังฟัง ($modeLabel)"
+            else -> "$voiceDot กำลังฟัง ($modeLabel)"
         }
-        statusBadgeView?.text = statusIcon
+        statusBadgeView?.text = statusText
+        statusBadgeView?.setTextColor(
+            if (state.isListening && !state.isPaused) Color.parseColor("#86EFAC")
+            else Color.parseColor("#93C5FD")
+        )
         pauseButtonView?.text = if (state.isPaused || !state.isListening) "▶" else "⏸"
+
+        val scale = state.popupFontScale.coerceIn(0.85f, 1.40f)
+        englishTextView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f * scale)
+        thaiTextView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f * scale)
 
         val enText = when {
             state.partialEnglish.isNotBlank() -> state.partialEnglish
@@ -287,7 +319,6 @@ class FloatingCaptionService : Service() {
 
     override fun onDestroy() {
         SessionBridge.updateState { it.copy(isPopupVisible = false) }
-        SessionBridge.onPopupClosed?.invoke()
         overlayView?.let { view ->
             runCatching { windowManager?.removeView(view) }
         }
@@ -320,9 +351,8 @@ class FloatingCaptionService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "floating_caption_channel"
-        private const val NOTIFICATION_ID = 2002
+        private const val NOTIFICATION_ID = 2102
         const val ACTION_START = "com.personal.interpreter.ACTION_START_POPUP"
         const val ACTION_STOP = "com.personal.interpreter.ACTION_STOP_POPUP"
     }
 }
-
