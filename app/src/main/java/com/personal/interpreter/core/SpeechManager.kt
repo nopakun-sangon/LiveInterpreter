@@ -24,7 +24,8 @@ class SpeechManager(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    private val mutedBeepStreams = mutableSetOf<Int>()
+    private val sessionMutedStreams = mutableSetOf<Int>()
+    private var musicTemporarilyMuted = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var activeReadPipe: ParcelFileDescriptor? = null
 
@@ -40,8 +41,8 @@ class SpeechManager(
         }
     }
 
-    private val unmuteBeepRunnable = Runnable {
-        restoreBeepStreams()
+    private val unmuteMusicRunnable = Runnable {
+        restoreMusicStream()
     }
 
     fun start(mode: AudioInputMode, preferOnDeviceStt: Boolean) {
@@ -51,6 +52,7 @@ class SpeechManager(
             onDeviceFailedFallbackToCloud = false
             isActive = true
             isPaused = false
+            muteSessionBeepStreams()
             startRecognitionCycle()
         }
     }
@@ -60,6 +62,7 @@ class SpeechManager(
             isPaused = true
             mainHandler.removeCallbacks(restartRunnable)
             stopRecognizerInternal()
+            restoreAllMutedStreams()
             onStatusChange("หยุดชั่วคราว")
         }
     }
@@ -68,6 +71,7 @@ class SpeechManager(
         mainHandler.post {
             if (!isActive) return@post
             isPaused = false
+            muteSessionBeepStreams()
             startRecognitionCycle()
         }
     }
@@ -78,6 +82,7 @@ class SpeechManager(
             isPaused = false
             mainHandler.removeCallbacks(restartRunnable)
             stopRecognizerInternal()
+            restoreAllMutedStreams()
             onStatusChange("หยุดการฟังแล้ว")
         }
     }
@@ -153,10 +158,12 @@ class SpeechManager(
         onStatusChange(modeLabel)
 
         try {
-            muteBeepStreamsTemporarily()
+            if (currentMode == AudioInputMode.MIC) {
+                muteMusicTemporarily(500L)
+            }
             recognizer.startListening(intent)
         } catch (e: Exception) {
-            restoreBeepStreams()
+            restoreMusicStream()
             Log.e(TAG, "startListening error", e)
             scheduleRestart(700L)
         }
@@ -240,6 +247,9 @@ class SpeechManager(
     }
 
     private fun stopRecognizerInternal() {
+        if (currentMode == AudioInputMode.MIC && speechRecognizer != null) {
+            muteMusicTemporarily(250L)
+        }
         speechRecognizer?.let { recognizer ->
             runCatching { recognizer.cancel() }
             runCatching { recognizer.destroy() }
@@ -251,39 +261,66 @@ class SpeechManager(
         }
         activeReadPipe = null
         AudioCaptureService.closeActivePipe()
-        restoreBeepStreams()
     }
 
     /**
-     * Silences the Android SpeechRecognizer start/stop beep without affecting STREAM_MUSIC (YouTube/TTS).
+     * Keeps notification & system beep streams muted for the whole active listening session
+     * so neither start-beep nor end-beep can play.
      */
-    private fun muteBeepStreamsTemporarily() {
+    private fun muteSessionBeepStreams() {
         val am = audioManager ?: return
-        mainHandler.removeCallbacks(unmuteBeepRunnable)
         val targetStreams = intArrayOf(AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM)
         for (stream in targetStreams) {
-            if (stream !in mutedBeepStreams) {
+            if (stream !in sessionMutedStreams) {
                 runCatching {
                     if (!am.isStreamMute(stream)) {
                         am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
-                        mutedBeepStreams.add(stream)
+                        sessionMutedStreams.add(stream)
                     }
                 }
             }
         }
-        mainHandler.postDelayed(unmuteBeepRunnable, 450L)
     }
 
-    private fun restoreBeepStreams() {
-        mainHandler.removeCallbacks(unmuteBeepRunnable)
+    /**
+     * Some Samsung/Google devices route the SpeechRecognizer beep through STREAM_MUSIC.
+     * In MIC mode we briefly mute STREAM_MUSIC around start/stop transitions only.
+     */
+    private fun muteMusicTemporarily(durationMs: Long) {
         val am = audioManager ?: return
-        if (mutedBeepStreams.isEmpty()) return
-        for (stream in mutedBeepStreams.toList()) {
+        mainHandler.removeCallbacks(unmuteMusicRunnable)
+        if (!musicTemporarilyMuted) {
+            runCatching {
+                if (!am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                    musicTemporarilyMuted = true
+                }
+            }
+        }
+        mainHandler.postDelayed(unmuteMusicRunnable, durationMs)
+    }
+
+    private fun restoreMusicStream() {
+        mainHandler.removeCallbacks(unmuteMusicRunnable)
+        val am = audioManager ?: return
+        if (musicTemporarilyMuted) {
+            runCatching {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            }
+            musicTemporarilyMuted = false
+        }
+    }
+
+    private fun restoreAllMutedStreams() {
+        restoreMusicStream()
+        val am = audioManager ?: return
+        if (sessionMutedStreams.isEmpty()) return
+        for (stream in sessionMutedStreams.toList()) {
             runCatching {
                 am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
             }
         }
-        mutedBeepStreams.clear()
+        sessionMutedStreams.clear()
     }
 
     companion object {
